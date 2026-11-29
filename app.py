@@ -263,9 +263,9 @@ if user_query:
             ]
 
             response = client.chat.completions.create(
-                model="deepseek-chat",
+                model="deepseek-v4-pro",
                 messages=chat_messages,
-                temperature=0.1
+                reasoning_effort="high"
             )
             code = clean_code_output(response.choices[0].message.content)
 
