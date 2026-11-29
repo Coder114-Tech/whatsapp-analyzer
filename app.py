@@ -226,6 +226,9 @@ You have two pre-loaded helper functions for queries involving sarcasm, teasing,
 - **Conversation & Time-Delta Logic:** When calculating reply times, double-texts, or conversation starters, sort by `timestamp` first, use `.shift()` / `.diff()`, and use `.median()` rather than `.mean()` for response times so overnight sleep gaps do not skew results.
 - **Network Graphs:** When using `networkx` to model interactions or replies, always weight edges by interaction count (`G[u][v]['weight'] += 1`) and pass `weight='weight'` into centrality metrics like `nx.pagerank()`.
 - **Circular Time Math:** When analyzing sleep schedules or quietest hours across midnight, use circular/modular 24-hour wrap-around logic rather than linear min/max hour averages.
+
+- **Calling `client` inside generated code:** Whenever you call `client.chat.completions.create(...)` inside generated Python code (e.g., to summarize or label clusters), ALWAYS use `model="deepseek-flash"` (never use `deepseek-chat`, which is retired). Do NOT wrap the API call in a silent `try/except` that falls back to raw keywords.
+- **Topic Modeling & Clustering:** Before running TF-IDF, LDA, or K-Means, ALWAYS drop `df['is_media']` AND filter out messages containing `omitted`, `sticker`, `image`, `gif`, `video`, `audio`, `deleted`, or `forwarded`, and strip timestamps/numbers via regex.
 """
 
 def clean_code_output(raw_text: str) -> str:
