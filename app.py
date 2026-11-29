@@ -277,6 +277,7 @@ if user_query:
                     "px": px,
                     "go": go,
                     "plt": plt,
+                    "client": client,
                     "semantic_search": semantic_search,
                     "llm_judge": llm_judge
                 }
