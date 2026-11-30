@@ -104,7 +104,7 @@ EMBED_MODEL_NAME = "intfloat/multilingual-e5-small"
 @st.cache_resource(show_spinner="Loading fast multilingual search model...")
 def get_embedder():
     model = SentenceTransformer(EMBED_MODEL_NAME)
-    model.max_seq_length = 96  # Caps attention cost for 3x faster CPU encoding
+    model.max_seq_length = 96
     return model
 
 
@@ -138,7 +138,7 @@ def parse_chat_cached(file_bytes: bytes, file_name: str) -> pd.DataFrame:
 
 @st.cache_data(persist="disk", show_spinner=False)
 def compute_embeddings_cached(file_bytes: bytes, file_name: str) -> np.ndarray:
-    """Only runs when semantic_search() is actually invoked, then caches to disk."""
+    """Lazy-computes embeddings on demand for meaningful text messages (>3 chars) and caches to disk."""
     df = parse_chat_cached(file_bytes, file_name)
     if df.empty:
         return np.empty((0, 384), dtype=np.float32)
@@ -147,7 +147,7 @@ def compute_embeddings_cached(file_bytes: bytes, file_name: str) -> np.ndarray:
     senders = df["sender"].fillna("").astype(str).str.slice(0, 20).tolist()
     is_media = df["is_media"].tolist()
 
-    valid_positions = [i for i, m in enumerate(is_media) if not m and len(msgs[i].strip()) > 1]
+    valid_positions = [i for i, m in enumerate(is_media) if not m and len(msgs[i].strip()) > 3]
     context_docs = []
     for i in valid_positions:
         prev_txt = f"{senders[i-1]}: {msgs[i-1][:80]}" if i > 0 and not is_media[i-1] else ""
@@ -185,7 +185,7 @@ with st.sidebar:
             "🧠 Smart (Flash + Thinking)",
             "🚀 Deep Pro (V4-Pro + Thinking)"
         ],
-        index=0,
+        index=1,
         help="Fast = instant stats & charts · Smart = reasoning for slang & subtext · Deep Pro = complex multi-step analysis."
     )
 
@@ -223,6 +223,7 @@ with st.sidebar:
     st.divider()
     if st.button("🗑️ Clear Chat History", use_container_width=True):
         st.session_state.messages = []
+        st.session_state.optimized_draft = ""
         st.rerun()
 
 if not uploaded_file:
@@ -266,9 +267,9 @@ k4.metric("Media & Stickers", f"{int(df['is_media'].sum()):,}", f"{days_span:,} 
 # ==========================================
 # 6. FAST PARALLEL AI HELPER TOOLS
 # ==========================================
-def semantic_search(query: str, top_k: int = 120, context_window: int = 2) -> pd.DataFrame:
+def semantic_search(query: str, top_k: int = 80, context_window: int = 2) -> pd.DataFrame:
     """Lazy-loads context embeddings on demand and finds top_k semantically similar messages."""
-    valid_mask = (~df["is_media"].values) & (df["message"].fillna("").str.len().values > 1)
+    valid_mask = (~df["is_media"].values) & (df["message"].fillna("").str.strip().str.len().values > 3)
     valid_indices = np.where(valid_mask)[0]
     if len(valid_indices) == 0:
         return pd.DataFrame(columns=list(df.columns) + ["similarity", "context_snippet"])
@@ -302,11 +303,14 @@ def semantic_search(query: str, top_k: int = 120, context_window: int = 2) -> pd
 
 
 def llm_judge(snippets: list[str], question: str, batch_size: int = 30) -> list[bool]:
-    """Evaluates snippets in parallel across threads using non-thinking deepseek-flash."""
+    """Evaluates up to 120 snippets in parallel across threads using non-thinking deepseek-flash."""
     if not snippets:
         return []
 
-    batches = [snippets[i:i + batch_size] for i in range(0, len(snippets), batch_size)]
+    # Hard cap to prevent runaway latency when users ask for "all messages"
+    capped = snippets[:120]
+    overflow = max(0, len(snippets) - 120)
+    batches = [capped[i:i + batch_size] for i in range(0, len(capped), batch_size)]
 
     def _eval_batch(batch: list[str]) -> list[bool]:
         numbered = "\n---\n".join(f"[{i}] {s}" for i, s in enumerate(batch))
@@ -336,7 +340,7 @@ def llm_judge(snippets: list[str], question: str, batch_size: int = 30) -> list[
     with ThreadPoolExecutor(max_workers=4) as pool:
         batch_results = list(pool.map(_eval_batch, batches))
 
-    return [flag for sub in batch_results for flag in sub]
+    return [flag for sub in batch_results for flag in sub] + ([False] * overflow)
 
 
 def discover_topics(n_topics: int = 8) -> pd.DataFrame:
@@ -425,6 +429,30 @@ def discover_topics(n_topics: int = 8) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values("Conversations", ascending=False).reset_index(drop=True)
 
 
+def improve_user_prompt(rough_prompt: str, df: pd.DataFrame, glossary: str) -> str:
+    """Rewrites a casual user query into a crisp, high-signal analytical prompt for ChatPulse AI."""
+    senders_list = ", ".join(df["sender"].value_counts().head(12).index.tolist())
+    glossary_note = f"\nGroup glossary/nicknames: {glossary.strip()}" if glossary.strip() else ""
+    meta_prompt = (
+        "You are a prompt engineer for a WhatsApp Group Chat Data Analyzer (powered by Python/Pandas + multilingual semantic search + LLM context judge).\n"
+        f"Chat members include: {senders_list}.{glossary_note}\n\n"
+        "Rewrite the user's rough question into a clear, specific, high-performing prompt that:\n"
+        "1. Specifies exact metrics, rankings, time windows, or chart types (e.g. bar chart, heatmap, leaderboard table).\n"
+        "2. Includes concrete multilingual/Cantonese Romanization/teen slang examples if the query is about behavior, emotion, or subtext.\n"
+        "3. Keeps scope fast and focused (e.g. asks for top 5–10 results or top sample quotes rather than exhaustive scans).\n"
+        "4. Excludes media/stickers unless explicitly requested.\n\n"
+        f"User's rough prompt: {rough_prompt}\n\n"
+        "Return ONLY the improved prompt text—no quotes, no preamble, no explanation."
+    )
+    resp = client.chat.completions.create(
+        model="deepseek-flash",
+        extra_body={"thinking": {"type": "disabled"}},
+        messages=[{"role": "user", "content": meta_prompt}],
+        temperature=0.3
+    )
+    return (resp.choices[0].message.content or rough_prompt).strip()
+
+
 # ==========================================
 # 7. SYSTEM PROMPT BUILDER
 # ==========================================
@@ -443,10 +471,10 @@ def build_system_prompt(df: pd.DataFrame, glossary: str) -> str:
 {glossary_section}
 ### Available Pre-Loaded Objects & Helper Tools
 You do NOT need to import `pd`, `np`, `px`, `go`, `plt`, `client`, `semantic_search`, `llm_judge`, or `discover_topics`—they are already in your execution environment:
-1. `semantic_search(query: str, top_k: int = 120, context_window: int = 2) -> pd.DataFrame`
+1. `semantic_search(query: str, top_k: int = 80, context_window: int = 2) -> pd.DataFrame`
    - Searches non-media messages using multilingual context embeddings and returns a DataFrame with `similarity` and `context_snippet` (where the target message is marked with `>>> TARGET:`).
 2. `llm_judge(snippets: list[str], question: str) -> list[bool]`
-   - Evaluates a list of `context_snippet` strings against a specific criterion on the `>>> TARGET:` line and returns a boolean list of the exact same length.
+   - Evaluates a list of `context_snippet` strings against a specific criterion on the `>>> TARGET:` line and returns a boolean list of the exact same length (capped at 120 items for speed).
 3. `discover_topics(n_topics: int = 8) -> pd.DataFrame`
    - Automatically clusters 20-minute conversation threads and uses DeepSeek to name and summarize the top topics with percentage shares.
 
@@ -457,9 +485,9 @@ You do NOT need to import `pd`, `np`, `px`, `go`, `plt`, `client`, `semantic_sea
    - For Plotly figures, always set `template="plotly_dark"` and clean titles/margins.
 3. **Exclude Media by Default:**
    - Unless the user explicitly asks about photos, stickers, or media, ALWAYS filter `df = df[~df['is_media']].copy()` before calculating streaks, message counts, or word frequencies.
-4. **Nuanced / Subtext / Slang Queries (Hybrid Search + Judge):**
-   - Never rely solely on literal keyword matching or raw `semantic_search` counts for behavioral/subtext questions (e.g., procrastinating, roasting, talking about crushes, excuses).
-   - Brainstorm 3–4 concrete phrases people actually text, run `semantic_search(..., top_k=80)` for each, deduplicate by original index/timestamp+message, cap at ~150 candidates, filter with `matches = llm_judge(candidates['context_snippet'].tolist(), "...")`, and slice `candidates[matches]`.
+4. **Nuanced / Subtext / Slang Queries (Fast Hybrid Search + Judge):**
+   - Never rely solely on literal keyword matching or raw `semantic_search` counts for behavioral/subtext questions.
+   - Brainstorm at most **3 concrete phrases** people actually text, run `semantic_search(..., top_k=50)` for each, deduplicate by timestamp + sender + message, **cap at 100 candidates (`candidates = candidates.head(100)`)**, filter with `matches = llm_judge(candidates['context_snippet'].tolist(), "...")`, and slice `candidates[matches]`.
 5. **Topic Discovery Queries:**
    - If the user asks what the most discussed topics or themes are, simply call `result = discover_topics(n_topics=8)`.
 6. **Calling `client` Directly:**
@@ -491,10 +519,12 @@ def render_output(obj, table_mode: str):
 
 
 # ==========================================
-# 9. QUICK STARTER PILLS & CHAT HISTORY
+# 9. QUICK STARTER PILLS, PROMPT IMPROVER & CHAT HISTORY
 # ==========================================
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "optimized_draft" not in st.session_state:
+    st.session_state.optimized_draft = ""
 
 STARTER_PROMPTS = [
     "🔥 Top 8 most discussed topics with % share",
@@ -511,6 +541,39 @@ picked_pill = st.pills(
     label_visibility="collapsed"
 )
 
+# Prompt Optimizer Studio
+run_optimized_prompt = None
+with st.expander("🪄 Prompt Optimizer — Turn a rough idea into a high-accuracy prompt", expanded=False):
+    draft_input = st.text_input(
+        "Type a rough idea (or leave blank to refine your last message):",
+        placeholder="e.g. who complains about school or teachers the most",
+        key="rough_prompt_box"
+    )
+    col_opt1, col_opt2 = st.columns([1, 1])
+    with col_opt1:
+        if st.button("✨ Improve Prompt", use_container_width=True):
+            source_text = draft_input.strip()
+            if not source_text:
+                # Fallback to most recent user message if box is blank
+                user_msgs = [m["text"] for m in st.session_state.messages if m["role"] == "user" and m.get("text")]
+                source_text = user_msgs[-1] if user_msgs else ""
+            if not source_text:
+                st.warning("Type a rough prompt above first!")
+            else:
+                with st.spinner("Optimizing prompt for multilingual & statistical precision..."):
+                    st.session_state.optimized_draft = improve_user_prompt(source_text, df, chat_glossary)
+
+    if st.session_state.optimized_draft:
+        edited_optimized = st.text_area(
+            "Optimized Prompt (editable):",
+            value=st.session_state.optimized_draft,
+            height=95
+        )
+        with col_opt2:
+            if st.button("🚀 Run Optimized Prompt", type="primary", use_container_width=True):
+                run_optimized_prompt = edited_optimized.strip()
+                st.session_state.optimized_draft = ""
+
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         if msg.get("text"):
@@ -525,7 +588,7 @@ for msg in st.session_state.messages:
 # 10. CHAT INPUT & EXECUTION PIPELINE
 # ==========================================
 typed_prompt = st.chat_input("Ask anything about your group chat...")
-user_prompt = typed_prompt or picked_pill
+user_prompt = typed_prompt or picked_pill or run_optimized_prompt
 
 if user_prompt:
     clean_prompt = re.sub(r"^[^\w\s]+\s*", "", user_prompt).strip()
